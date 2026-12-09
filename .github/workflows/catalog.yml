@@ -39,10 +39,21 @@ jobs:
           if gh release download catalog --pattern index.json --dir old 2>/dev/null && cmp -s old/index.json dist/index.json; then
             echo "unchanged"; exit 0
           fi
-          # packs are named by content, so new ones are uploaded and the ones no index names any more are removed
-          gh release upload catalog dist/*.json.gz --clobber
+          # packs are named by content, so only the ones the release does not have yet are uploaded.
+          # GitHub limits how fast assets may be added, so go slowly and retry.
+          existing=$(gh release view catalog --json assets --jq '.assets[].name')
+          for f in dist/*.json.gz; do
+            n=$(basename "$f")
+            echo "$existing" | grep -qx "$n" && continue
+            for try in 1 2 3 4 5 6; do
+              gh release upload catalog "$f" --clobber && break
+              echo "retry $try for $n"; sleep $((try * 30))
+            done
+            sleep 2
+          done
+          # the index goes last: the app only sees packs that are already there
           gh release upload catalog dist/index.json --clobber
           keep=$(ls dist)
           for a in $(gh release view catalog --json assets --jq '.assets[].name'); do
-            echo "$keep" | grep -qx "$a" || gh release delete-asset catalog "$a" --yes
+            echo "$keep" | grep -qx "$a" || { gh release delete-asset catalog "$a" --yes; sleep 1; }
           done
