@@ -98,6 +98,8 @@ def tied_file(profile, kind, machines):
 # OrcaSlicer's profiles are the base. These slicers use the same profile format (Qidi Studio and Creality Print are forks
 # of Bambu Studio and Orca); from them only the printer models Orca does not have are added.
 ENGINES = [("orcaslicer", None), ("qidistudio", "Qidi Studio"), ("crealityprint", "Creality Print")]
+# Qidi Studio files its printers under series ("X 3 Series"); the maker is what a person looks for
+VENDOR_OVERRIDE = {"qidistudio": "Qidi"}
 
 
 def build(bundle_bytes, out_dir):
@@ -126,7 +128,7 @@ def build(bundle_bytes, out_dir):
             if r["kind"] != "machine":
                 continue
             p = r["profile"]
-            vendor = p.get("vendor") or r["id"].split(":")[-1].split("/")[0]
+            vendor = VENDOR_OVERRIDE.get(eng) or p.get("vendor") or r["id"].split(":")[-1].split("/")[0]
             mm_name = p["source_id"].rsplit("/", 1)[-1]
             variants = {}
             for v, vv in sorted(p["variants"].items(), key=lambda kv: float(re.match(r"[0-9.]+", kv[0]).group(0)) if re.match(r"[0-9.]+", kv[0]) else 99):
