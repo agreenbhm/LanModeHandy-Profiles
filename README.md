@@ -11,3 +11,5 @@ the `catalog` release of this repository.
 Run it yourself: `python build_catalog.py --out dist` (standard library only).
 
 See NOTICE.md for where the data comes from and under what terms.
+
+Licence question to SimplyPrint: https://github.com/SimplyPrint/slicer-profiles-db/issues/16
