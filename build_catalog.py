@@ -94,85 +94,112 @@ def tied_file(profile, kind, machines):
     return with_variants(s, "filament" if kind == "filament" else "process")
 
 
+
+# OrcaSlicer's profiles are the base. These slicers use the same profile format (Qidi Studio and Creality Print are forks
+# of Bambu Studio and Orca); from them only the printer models Orca does not have are added.
+ENGINES = [("orcaslicer", None), ("qidistudio", "Qidi Studio"), ("crealityprint", "Creality Print")]
+
+
 def build(bundle_bytes, out_dir):
     import os
     z = zipfile.ZipFile(io.BytesIO(bundle_bytes))
     manifest = json.loads(z.read("manifest.json"))
-    rows = [json.loads(l) for l in z.read("profiles.ndjson").splitlines()]
-    rows = [r for r in rows if r["engine"] == "orcaslicer"]
+    all_rows = [json.loads(l) for l in z.read("profiles.ndjson").splitlines()]
 
-    # SimplyPrint's own names for the printer models, by the upstream model they were mapped to
-    sp_names = collections.defaultdict(list)
+    # SimplyPrint's own names for the printer models, by the upstream model they were mapped to (per engine)
+    sp_names = collections.defaultdict(lambda: collections.defaultdict(list))
     for m in manifest["coverage"]["base"]["models"]:
-        out = (m.get("outcomes") or {}).get("orcaslicer") or {}
-        for src in out.get("source_profiles", []):
-            sp_names[src.split("/", 1)[-1]].append({"id": m["id"], "brand": m["brand"], "name": m["name"]})
+        for eng_name, out in (m.get("outcomes") or {}).items():
+            for src in (out or {}).get("source_profiles", []):
+                sp_names[eng_name][src.split("/", 1)[-1]].append({"id": m["id"], "brand": m["brand"], "name": m["name"]})
 
     models = {}          # printer_model key -> info
     machine_names = {}   # (printer_model, variant) -> machine profile name
-    for r in rows:
-        if r["kind"] != "machine":
-            continue
-        p = r["profile"]
-        vendor = p.get("vendor") or r["id"].split(":")[-1].split("/")[0]
-        mm_name = p["source_id"].rsplit("/", 1)[-1]
-        variants = {}
-        for v, vv in sorted(p["variants"].items(), key=lambda kv: float(re.match(r"[0-9.]+", kv[0]).group(0)) if re.match(r"[0-9.]+", kv[0]) else 99):
-            key = vv["data"].get("printer_model") or mm_name
-            machine_names[(key, v)] = vv["name"]
-            variants[v] = (key, vv)
-        if not variants:
-            continue
-        key = next(iter(variants.values()))[0]
-        base = next(iter(variants.values()))[1]["data"]
-        w, d = bed_size(base.get("printable_area"))
-        h = first(base.get("printable_height"))
-        start = str(first(base.get("machine_start_gcode")) or "")
-        call = START_CALL.search(start)
-        models[key] = {
-            "id": slug(vendor + " " + mm_name),
-            "vendor": vendor,
-            "name": mm_name,
-            "model_key": key,
-            "sp": sp_names.get(vendor + "/" + mm_name, []) or sp_names.get(mm_name, []),
-            "family": first(p["machine_model"].get("family")) if isinstance(p.get("machine_model"), dict) else None,
-            "nozzles": list(variants.keys()),
-            "bed": [w, d],
-            "height": int(float(h)) if h not in (None, "") else None,
-            "flavor": first(base.get("gcode_flavor")),
-            "start_macro": call.group(0).strip() if call else None,
-            "machines": {v: vv["name"] for v, (_, vv) in variants.items()},
-            "_machine_files": [machine_file(vv["name"], v, vv["data"], key) for v, (_, vv) in variants.items()],
-            "_process": {}, "_filament": {},
-        }
-
     shared = {}
     unresolved = 0
-    for r in rows:
-        if r["kind"] not in ("print", "filament"):
-            continue
-        p = r["profile"]
-        kind = "process" if r["kind"] == "print" else "filament"
-        compat = p.get("compatible_printers") or {}
-        if not compat:
-            if kind == "filament":
-                shared[p["name"]] = {k: v for k, v in tied_file(p, kind, []).items() if k != "compatible_printers"}
-            continue
-        for model_key, nozzles in compat.items():
-            m = models.get(model_key)
-            if m is None:
-                unresolved += 1
+    used = {"process": set(), "filament": set()}   # profile names taken so far, so a later engine does not overwrite them
+
+    for eng, label in ENGINES:
+        rows = [r for r in all_rows if r["engine"] == eng]
+        mine = set()     # model keys this engine adds
+        for r in rows:
+            if r["kind"] != "machine":
                 continue
-            names = [machine_names[(model_key, n)] for n in nozzles if (model_key, n) in machine_names]
-            if not names:
-                unresolved += 1
+            p = r["profile"]
+            vendor = p.get("vendor") or r["id"].split(":")[-1].split("/")[0]
+            mm_name = p["source_id"].rsplit("/", 1)[-1]
+            variants = {}
+            for v, vv in sorted(p["variants"].items(), key=lambda kv: float(re.match(r"[0-9.]+", kv[0]).group(0)) if re.match(r"[0-9.]+", kv[0]) else 99):
+                key = vv["data"].get("printer_model") or mm_name
+                variants[v] = (key, vv)
+            if not variants:
                 continue
-            slot = m["_" + kind]
-            # the same profile named twice (a generic and its per-vendor twin) keeps one entry; compat lists merge
-            if p["name"] in slot:
-                slot[p["name"]]["compatible_printers"] = sorted(set(slot[p["name"]]["compatible_printers"]) | set(names))
-            else:
-                slot[p["name"]] = tied_file(p, kind, names)
+            key = next(iter(variants.values()))[0]
+            mid = slug(vendor + " " + mm_name)
+            # a model another engine already gave is not added again (nor under a name that is taken)
+            if key in models or any(m["id"] == mid for m in models.values()):
+                continue
+            for v, (k, vv) in variants.items():
+                machine_names[(k, v)] = vv["name"]
+            base = next(iter(variants.values()))[1]["data"]
+            w, d = bed_size(base.get("printable_area"))
+            h = first(base.get("printable_height"))
+            start = str(first(base.get("machine_start_gcode")) or "")
+            call = START_CALL.search(start)
+            models[key] = {
+                "id": mid,
+                "vendor": vendor,
+                "name": mm_name,
+                "model_key": key,
+                "engine": eng,
+                "sp": sp_names[eng].get(vendor + "/" + mm_name, []) or sp_names[eng].get(mm_name, []),
+                "family": first(p["machine_model"].get("family")) if isinstance(p.get("machine_model"), dict) else None,
+                "nozzles": list(variants.keys()),
+                "bed": [w, d],
+                "height": int(float(h)) if h not in (None, "") else None,
+                "flavor": first(base.get("gcode_flavor")),
+                "start_macro": call.group(0).strip() if call else None,
+                "machines": {v: vv["name"] for v, (_, vv) in variants.items()},
+                "_machine_files": [machine_file(vv["name"], v, vv["data"], key) for v, (_, vv) in variants.items()],
+                "_process": {}, "_filament": {},
+            }
+            mine.add(key)
+
+        for r in rows:
+            if r["kind"] not in ("print", "filament"):
+                continue
+            p = r["profile"]
+            kind = "process" if r["kind"] == "print" else "filament"
+            compat = p.get("compatible_printers") or {}
+            if not compat:
+                # generic filaments (no printer named) come from the primary engine only
+                if kind == "filament" and label is None:
+                    shared[p["name"]] = {k: v for k, v in tied_file(p, kind, []).items() if k != "compatible_printers"}
+                continue
+            for model_key, nozzles in compat.items():
+                if model_key not in mine:
+                    if model_key not in models:
+                        unresolved += 1
+                    continue
+                m = models[model_key]
+                names = [machine_names[(model_key, n)] for n in nozzles if (model_key, n) in machine_names]
+                if not names:
+                    unresolved += 1
+                    continue
+                slot = m["_" + kind]
+                pname = p["name"]
+                # a name another engine's profile has already is made distinct by saying where this one comes from
+                if label is not None and pname not in slot and pname in used[kind]:
+                    pname = f"{pname} ({label})"
+                if pname in slot:
+                    slot[pname]["compatible_printers"] = sorted(set(slot[pname]["compatible_printers"]) | set(names))
+                else:
+                    slot[pname] = tied_file({**p, "name": pname}, kind, names)
+        # the names now taken, for the engines after this one
+        for key in mine:
+            used["process"].update(models[key]["_process"]); used["filament"].update(models[key]["_filament"])
+        if label is None:
+            used["filament"].update(shared)
 
     os.makedirs(out_dir, exist_ok=True)
     index_models = []
@@ -206,14 +233,16 @@ def build(bundle_bytes, out_dir):
     index = {
         "schema": SCHEMA,
         "source": {"name": "SimplyPrint/slicer-profiles-db", "bundle_sha256": manifest.get("profiles_sha256"),
-                   "slicer": "orcaslicer", "slicer_version": eng.get("version")},
+                   "slicer": "orcaslicer", "slicer_version": eng.get("version"),
+                   "also": [e for e, l in ENGINES if l]},
         "shared": {"pack": shared_rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()},
         "models": index_models,
     }
     # `built` stays out of the hash so that an unchanged source gives an unchanged index
     with open(os.path.join(out_dir, "index.json"), "wb") as f:
         f.write(dumps(index))
-    print(f"{len(index_models)} printer models, {total / 1e6:.1f} MB of packs, shared {len(shared)} filaments, "
+    extra = collections.Counter(m["engine"] for m in index_models)
+    print(f"{len(index_models)} printer models {dict(extra)}, {total / 1e6:.1f} MB of packs, shared {len(shared)} filaments, "
           f"{unresolved} unresolved compat refs, orca {eng.get('version')}", file=sys.stderr)
 
 
